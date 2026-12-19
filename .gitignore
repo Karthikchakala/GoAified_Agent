@@ -1,0 +1,34 @@
+# Environment & secrets
+.env
+.env.local
+*.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local model caches
+.fastembed_cache/
+.huggingface/
+models_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temp / audio outputs
+*.mp3
+*.wav
+*.webm
+tmp/
+logs/

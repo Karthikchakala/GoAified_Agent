@@ -1,0 +1,704 @@
+(() => {
+  'use strict';
+
+  const state = {
+    history: [],
+    sending: false,
+    mediaRecorder: null,
+    audioChunks: [],
+    recStream: null,
+    recTimerInterval: null,
+    recSeconds: 0,
+    recCancelled: false,
+    activeAudio: null,
+    activeAudioBtn: null,
+  };
+
+  const els = {
+    appShell: document.getElementById('appShell'),
+    collapseSidebarBtn: document.getElementById('collapseSidebarBtn'),
+    expandSidebarBtn: document.getElementById('expandSidebarBtn'),
+    ragStatusDot: document.getElementById('ragStatusDot'),
+    ragStatusValue: document.getElementById('ragStatusValue'),
+    mcpStatusDot: document.getElementById('mcpStatusDot'),
+    mcpStatusValue: document.getElementById('mcpStatusValue'),
+    modelPill: document.getElementById('modelPill'),
+    setupBanner: document.getElementById('setupBanner'),
+    setupBannerText: document.getElementById('setupBannerText'),
+    ticketList: document.getElementById('ticketList'),
+    refreshTicketsBtn: document.getElementById('refreshTicketsBtn'),
+    newChatBtn: document.getElementById('newChatBtn'),
+    chatScroll: document.getElementById('chatScroll'),
+    emptyState: document.getElementById('emptyState'),
+    messagesContainer: document.getElementById('messagesContainer'),
+    composerForm: document.getElementById('composerForm'),
+    messageInput: document.getElementById('messageInput'),
+    micBtn: document.getElementById('micBtn'),
+    sendBtn: document.getElementById('sendBtn'),
+    recordingBar: document.getElementById('recordingBar'),
+    recTimer: document.getElementById('recTimer'),
+    cancelRecBtn: document.getElementById('cancelRecBtn'),
+    stopRecBtn: document.getElementById('stopRecBtn'),
+  };
+
+  /* ------------------------------------------------------------------------ */
+  /* Safe HTML escaping & lightweight Markdown renderer                       */
+  /* ------------------------------------------------------------------------ */
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatInline(raw) {
+    let s = escapeHtml(raw);
+    // Inline source citations [Source: ...]
+    s = s.replace(
+      /\[Source:\s*([^\]]+)\]/gi,
+      (_, body) => `<span class="inline-citation">${body.trim()}</span>`
+    );
+    // Inline code
+    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    // Bold
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    // Italic
+    s = s.replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,!?;:]|$)/g, '$1<em>$2</em>');
+    // Highlight employee IDs (E102) and ticket IDs (HD-1001) subtly outside tags
+    s = s.replace(
+      /(^|[\s(])((?:HD-\d{3,6}|E\d{3,6}))(?=$|[\s.,;:)!?])/g,
+      '$1<span class="mono-inline">$2</span>'
+    );
+    return s;
+  }
+
+  function renderMarkdown(text) {
+    if (!text) return '';
+    const lines = String(text).replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      // Fenced code block
+      if (line.trim().startsWith('```')) {
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+          codeLines.push(escapeHtml(lines[i]));
+          i += 1;
+        }
+        i += 1;
+        out.push(`<pre><code>${codeLines.join('\n')}</code></pre>`);
+        continue;
+      }
+
+      // Markdown table
+      if (
+        line.trim().startsWith('|') &&
+        i + 1 < lines.length &&
+        /^\|[\s:\-|]+\|$/.test(lines[i + 1].trim())
+      ) {
+        const headerCells = line
+          .trim()
+          .slice(1, -1)
+          .split('|')
+          .map((c) => `<th>${formatInline(c.trim())}</th>`)
+          .join('');
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim().startsWith('|')) {
+          const cells = lines[i]
+            .trim()
+            .slice(1, -1)
+            .split('|')
+            .map((c) => `<td>${formatInline(c.trim())}</td>`)
+            .join('');
+          bodyRows.push(`<tr>${cells}</tr>`);
+          i += 1;
+        }
+        out.push(`<table><thead><tr>${headerCells}</tr></thead><tbody>${bodyRows.join('')}</tbody></table>`);
+        continue;
+      }
+
+      // Unordered list
+      if (/^\s*[-*•]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+          items.push(`<li>${formatInline(lines[i].replace(/^\s*[-*•]\s+/, ''))}</li>`);
+          i += 1;
+        }
+        out.push(`<ul>${items.join('')}</ul>`);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push(`<li>${formatInline(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+          i += 1;
+        }
+        out.push(`<ol>${items.join('')}</ol>`);
+        continue;
+      }
+
+      // Heading
+      const heading = line.match(/^(#{1,4})\s+(.+)$/);
+      if (heading) {
+        out.push(`<p><strong>${formatInline(heading[2])}</strong></p>`);
+        i += 1;
+        continue;
+      }
+
+      // Blank line
+      if (!line.trim()) {
+        i += 1;
+        continue;
+      }
+
+      // Paragraph
+      const paraLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !lines[i].trim().startsWith('```') &&
+        !/^\s*[-*•]\s+/.test(lines[i]) &&
+        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !/^#{1,4}\s+/.test(lines[i])
+      ) {
+        paraLines.push(formatInline(lines[i]));
+        i += 1;
+      }
+      out.push(`<p>${paraLines.join('<br />')}</p>`);
+    }
+
+    return out.join('');
+  }
+
+  function scrollToBottom() {
+    els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
+  }
+
+  function autoResizeTextarea() {
+    const el = els.messageInput;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* System status & Tickets                                                  */
+  /* ------------------------------------------------------------------------ */
+  async function loadStatus() {
+    try {
+      const res = await fetch('/api/status');
+      if (!res.ok) throw new Error('status error');
+      const data = await res.json();
+
+      els.ragStatusValue.textContent = `${data.rag_docs_count} docs · ${data.rag_chunks_count}`;
+      els.ragStatusDot.className = `status-dot ${data.rag_chunks_count > 0 ? 'ok' : 'warn'}`;
+
+      els.mcpStatusValue.textContent = data.mcp_connected ? 'Online' : 'Offline';
+      els.mcpStatusDot.className = `status-dot ${data.mcp_connected ? 'ok' : 'err'}`;
+
+      els.modelPill.textContent = `${data.llm_model} · ${data.tts_provider}-tts`;
+
+      if (Array.isArray(data.missing_keys) && data.missing_keys.length > 0) {
+        const keyList = data.missing_keys.map((k) => `<code>${escapeHtml(k)}</code>`).join(', ');
+        els.setupBannerText.innerHTML =
+          `Setup required: add ${keyList} in your <code>.env</code> file and restart the app container to enable full AI &amp; voice features.`;
+        els.setupBanner.classList.remove('hidden');
+      } else {
+        els.setupBanner.classList.add('hidden');
+      }
+    } catch {
+      els.mcpStatusValue.textContent = 'Check';
+      els.mcpStatusDot.className = 'status-dot warn';
+      els.modelPill.textContent = 'offline';
+    }
+  }
+
+  async function loadTickets() {
+    try {
+      const res = await fetch('/api/tickets?limit=12');
+      if (!res.ok) throw new Error('tickets error');
+      const tickets = await res.json();
+      if (!Array.isArray(tickets) || tickets.length === 0) {
+        els.ticketList.innerHTML = '<div class="empty-tickets">No tickets yet.</div>';
+        return;
+      }
+
+      els.ticketList.innerHTML = tickets
+        .map((t) => {
+          const prioClass = (t.priority || 'low').toLowerCase();
+          return `
+            <div class="ticket-item" data-ticket-id="${escapeHtml(t.ticket_id)}" data-emp="${escapeHtml(t.employee_id)}">
+              <div class="ticket-top">
+                <span class="ticket-id">
+                  <span class="priority-dot ${prioClass}" title="${escapeHtml(t.priority)} priority"></span>
+                  ${escapeHtml(t.ticket_id)}
+                </span>
+                <span class="ticket-status">${escapeHtml(t.status)}</span>
+              </div>
+              <div class="ticket-subject" title="${escapeHtml(t.subject)}">${escapeHtml(t.subject)}</div>
+              <div class="ticket-meta">${escapeHtml(t.category)} · ${escapeHtml(t.employee_id)} · ${escapeHtml(t.priority)}</div>
+            </div>
+          `;
+        })
+        .join('');
+
+      els.ticketList.querySelectorAll('.ticket-item').forEach((item) => {
+        item.addEventListener('click', () => {
+          const id = item.getAttribute('data-ticket-id');
+          const emp = item.getAttribute('data-emp');
+          els.messageInput.value = `Show the current status of ticket ${id} for ${emp}.`;
+          autoResizeTextarea();
+          els.messageInput.focus();
+        });
+      });
+    } catch {
+      els.ticketList.innerHTML = '<div class="empty-tickets">Unable to load tickets.</div>';
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Audio playback                                                           */
+  /* ------------------------------------------------------------------------ */
+  function stopActiveAudio() {
+    if (state.activeAudio) {
+      state.activeAudio.pause();
+      state.activeAudio.currentTime = 0;
+      state.activeAudio = null;
+    }
+    if (state.activeAudioBtn) {
+      state.activeAudioBtn.classList.remove('playing');
+      state.activeAudioBtn.innerHTML = replayIconHtml('Replay audio');
+      state.activeAudioBtn = null;
+    }
+  }
+
+  function replayIconHtml(label) {
+    return `
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path d="M2.5 2L9.5 6L2.5 10V2Z" fill="currentColor" />
+      </svg>
+      <span>${escapeHtml(label)}</span>
+    `;
+  }
+
+  function playBase64Audio(base64, mimeType, buttonEl) {
+    if (!base64) return;
+    if (state.activeAudioBtn === buttonEl && state.activeAudio) {
+      stopActiveAudio();
+      return;
+    }
+    stopActiveAudio();
+
+    const audio = new Audio(`data:${mimeType || 'audio/mpeg'};base64,${base64}`);
+    state.activeAudio = audio;
+    state.activeAudioBtn = buttonEl || null;
+
+    if (buttonEl) {
+      buttonEl.classList.add('playing');
+      buttonEl.innerHTML = replayIconHtml('Stop audio');
+    }
+
+    audio.addEventListener('ended', () => {
+      if (state.activeAudio === audio) stopActiveAudio();
+    });
+    audio.addEventListener('error', () => {
+      if (state.activeAudio === audio) stopActiveAudio();
+    });
+    audio.play().catch(() => {
+      if (state.activeAudio === audio) stopActiveAudio();
+    });
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Message rendering                                                        */
+  /* ------------------------------------------------------------------------ */
+  function hideEmptyState() {
+    els.emptyState.classList.add('hidden');
+  }
+
+  function appendUserMessage(text, { isVoice = false } = {}) {
+    hideEmptyState();
+    const wrapper = document.createElement('div');
+    wrapper.className = 'msg msg-user';
+    const voiceLabel = isVoice
+      ? `<div class="voice-tag">
+           <svg width="11" height="11" viewBox="0 0 18 18" fill="none">
+             <rect x="6.5" y="2.25" width="5" height="8.5" rx="2.5" stroke="currentColor" stroke-width="1.6"/>
+             <path d="M4 8.75C4 11.5 6.2 13.75 9 13.75C11.8 13.75 14 11.5 14 8.75" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+           </svg>
+           Voice transcript
+         </div>`
+      : '';
+    wrapper.innerHTML = `<div class="msg-user-bubble">${voiceLabel}${escapeHtml(text)}</div>`;
+    els.messagesContainer.appendChild(wrapper);
+    scrollToBottom();
+  }
+
+  function appendThinking(label = 'Checking guardrails & tools') {
+    hideEmptyState();
+    const el = document.createElement('div');
+    el.className = 'msg msg-assistant';
+    el.innerHTML = `
+      <div class="msg-assistant-header">Deskline</div>
+      <div class="thinking-row">
+        <span class="thinking-dots"><span></span><span></span><span></span></span>
+        <span>${escapeHtml(label)}…</span>
+      </div>
+    `;
+    els.messagesContainer.appendChild(el);
+    scrollToBottom();
+    return el;
+  }
+
+  function appendAssistantMessage(data, { autoPlay = false } = {}) {
+    hideEmptyState();
+    const wrapper = document.createElement('div');
+    wrapper.className = 'msg msg-assistant';
+
+    const header = document.createElement('div');
+    header.className = 'msg-assistant-header';
+    header.textContent = 'Deskline';
+    wrapper.appendChild(header);
+
+    const body = document.createElement('div');
+    body.className = 'msg-assistant-body';
+    body.innerHTML = renderMarkdown(data.answer || '');
+    wrapper.appendChild(body);
+
+    // Inline metadata strip (compact, relevant pills only)
+    const pills = [];
+    const gStatus = data.guardrail_status || 'passed';
+    if (gStatus === 'passed') {
+      pills.push(`<span class="meta-pill guardrail-ok">Guardrail: Passed</span>`);
+    } else if (gStatus === 'blocked_injection') {
+      pills.push(`<span class="meta-pill guardrail-blocked">Guardrail: Blocked (Injection)</span>`);
+    } else if (gStatus === 'blocked_off_topic') {
+      pills.push(`<span class="meta-pill guardrail-offtopic">Guardrail: Off-topic</span>`);
+    }
+
+    if (data.pii_redacted) {
+      const types = (data.pii_types_detected || []).length
+        ? ` (${escapeHtml(data.pii_types_detected.join(', '))})`
+        : '';
+      pills.push(`<span class="meta-pill pii">PII Redacted${types}</span>`);
+    }
+
+    if (Array.isArray(data.tools_used) && data.tools_used.length > 0) {
+      const compactTools = data.tools_used.map((t) => escapeHtml(t)).join(' · ');
+      pills.push(`<span class="meta-pill tool">${compactTools}</span>`);
+    }
+
+    const metaStrip = document.createElement('div');
+    metaStrip.className = 'meta-strip';
+    metaStrip.innerHTML = pills.join('');
+
+    let replayBtn = null;
+    if (data.audio_base64) {
+      replayBtn = document.createElement('button');
+      replayBtn.type = 'button';
+      replayBtn.className = 'audio-replay-btn';
+      replayBtn.innerHTML = replayIconHtml('Replay audio');
+      replayBtn.addEventListener('click', () => {
+        playBase64Audio(data.audio_base64, data.audio_mime_type, replayBtn);
+      });
+      metaStrip.appendChild(replayBtn);
+    }
+
+    if (metaStrip.children.length > 0) {
+      wrapper.appendChild(metaStrip);
+    }
+
+    // Collapsible Sources citation bar
+    if (Array.isArray(data.sources) && data.sources.length > 0) {
+      const box = document.createElement('div');
+      box.className = 'sources-box';
+      const count = data.sources.length;
+      const listId = `src-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      box.innerHTML = `
+        <button type="button" class="sources-toggle" aria-expanded="false" aria-controls="${listId}">
+          <span>Sources (${count} policy section${count === 1 ? '' : 's'})</span>
+          <span class="mono">Show</span>
+        </button>
+        <div class="sources-list hidden" id="${listId}">
+          ${data.sources
+            .map(
+              (s) => `
+                <div class="source-item">
+                  <div class="source-head">
+                    <span>${escapeHtml(s.source_file)} — ${escapeHtml(s.section_title)}</span>
+                    <span class="source-score">score ${Number(s.score || 0).toFixed(2)}</span>
+                  </div>
+                  ${s.excerpt ? `<div class="source-excerpt">${escapeHtml(s.excerpt)}</div>` : ''}
+                </div>
+              `
+            )
+            .join('')}
+        </div>
+      `;
+      const toggle = box.querySelector('.sources-toggle');
+      const list = box.querySelector('.sources-list');
+      const label = toggle.querySelector('.mono');
+      toggle.addEventListener('click', () => {
+        const isHidden = list.classList.toggle('hidden');
+        toggle.setAttribute('aria-expanded', String(!isHidden));
+        label.textContent = isHidden ? 'Show' : 'Hide';
+      });
+      wrapper.appendChild(box);
+    }
+
+    els.messagesContainer.appendChild(wrapper);
+    scrollToBottom();
+
+    if (autoPlay && replayBtn && data.audio_base64) {
+      playBase64Audio(data.audio_base64, data.audio_mime_type, replayBtn);
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Send Text                                                                */
+  /* ------------------------------------------------------------------------ */
+  function setBusy(busy) {
+    state.sending = busy;
+    els.sendBtn.disabled = busy;
+    els.micBtn.disabled = busy;
+  }
+
+  async function sendTextMessage(text) {
+    const clean = (text || '').trim();
+    if (!clean || state.sending) return;
+
+    setBusy(true);
+    els.messageInput.value = '';
+    autoResizeTextarea();
+    appendUserMessage(clean);
+    const thinking = appendThinking('Checking guardrails & tools');
+
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: clean,
+          history: state.history.slice(-8),
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Request failed (${res.status})`);
+      }
+      const data = await res.json();
+      thinking.remove();
+      appendAssistantMessage(data);
+
+      state.history.push({ role: 'user', content: clean });
+      state.history.push({ role: 'assistant', content: data.answer });
+
+      if (data.ticket_created) {
+        loadTickets();
+      }
+      if (data.missing_key) {
+        loadStatus();
+      }
+    } catch (err) {
+      thinking.remove();
+      appendAssistantMessage({
+        answer: `Could not reach the Deskline backend: ${err.message}`,
+        guardrail_status: 'passed',
+      });
+    } finally {
+      setBusy(false);
+      els.messageInput.focus();
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Voice Recording (MediaRecorder API)                                      */
+  /* ------------------------------------------------------------------------ */
+  function formatSeconds(sec) {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function resetRecordingUi() {
+    clearInterval(state.recTimerInterval);
+    state.recTimerInterval = null;
+    state.recSeconds = 0;
+    els.recTimer.textContent = '0:00';
+    els.recordingBar.classList.add('hidden');
+    els.composerForm.classList.remove('hidden');
+    if (state.recStream) {
+      state.recStream.getTracks().forEach((t) => t.stop());
+      state.recStream = null;
+    }
+  }
+
+  async function startRecording() {
+    if (state.sending || state.mediaRecorder) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      appendAssistantMessage({
+        answer: 'Voice recording is not supported in this browser context. Please use localhost/HTTPS or type your message.',
+        guardrail_status: 'passed',
+      });
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      state.recStream = stream;
+      state.audioChunks = [];
+      state.recCancelled = false;
+
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : '';
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      state.mediaRecorder = recorder;
+      recorder.addEventListener('dataavailable', (e) => {
+        if (e.data && e.data.size > 0) state.audioChunks.push(e.data);
+      });
+      recorder.addEventListener('stop', async () => {
+        const wasCancelled = state.recCancelled;
+        const chunks = state.audioChunks.slice();
+        const type = recorder.mimeType || 'audio/webm';
+        state.mediaRecorder = null;
+        resetRecordingUi();
+        if (!wasCancelled && chunks.length > 0) {
+          const blob = new Blob(chunks, { type });
+          await sendVoiceBlob(blob);
+        }
+      });
+
+      recorder.start();
+      els.composerForm.classList.add('hidden');
+      els.recordingBar.classList.remove('hidden');
+      state.recSeconds = 0;
+      els.recTimer.textContent = '0:00';
+      state.recTimerInterval = setInterval(() => {
+        state.recSeconds += 1;
+        els.recTimer.textContent = formatSeconds(state.recSeconds);
+      }, 1000);
+    } catch (err) {
+      resetRecordingUi();
+      appendAssistantMessage({
+        answer: `Microphone permission denied or unavailable: ${err.message}`,
+        guardrail_status: 'passed',
+      });
+    }
+  }
+
+  async function sendVoiceBlob(blob) {
+    setBusy(true);
+    const thinking = appendThinking('Transcribing & running guardrails');
+    try {
+      const form = new FormData();
+      const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
+      form.append('audio', blob, `voice-query.${ext}`);
+      form.append('history_json', JSON.stringify(state.history.slice(-8)));
+
+      const res = await fetch('/api/voice', { method: 'POST', body: form });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Voice request failed (${res.status})`);
+      }
+      const data = await res.json();
+      thinking.remove();
+
+      if (data.transcript) {
+        appendUserMessage(data.transcript, { isVoice: true });
+      }
+      appendAssistantMessage(data, { autoPlay: true });
+
+      if (data.transcript) {
+        state.history.push({ role: 'user', content: data.transcript });
+        state.history.push({ role: 'assistant', content: data.answer });
+      }
+      if (data.ticket_created) {
+        loadTickets();
+      }
+      if (data.missing_key) {
+        loadStatus();
+      }
+    } catch (err) {
+      thinking.remove();
+      appendAssistantMessage({
+        answer: `Voice processing failed: ${err.message}`,
+        guardrail_status: 'passed',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Event listeners                                                          */
+  /* ------------------------------------------------------------------------ */
+  els.collapseSidebarBtn.addEventListener('click', () => {
+    els.appShell.classList.add('sidebar-collapsed');
+  });
+
+  els.expandSidebarBtn.addEventListener('click', () => {
+    els.appShell.classList.toggle('sidebar-collapsed');
+  });
+
+  els.refreshTicketsBtn.addEventListener('click', loadTickets);
+
+  els.newChatBtn.addEventListener('click', () => {
+    stopActiveAudio();
+    state.history = [];
+    els.messagesContainer.innerHTML = '';
+    els.emptyState.classList.remove('hidden');
+    els.messageInput.focus();
+  });
+
+  document.querySelectorAll('.prompt-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const prompt = btn.getAttribute('data-prompt');
+      if (prompt) sendTextMessage(prompt);
+    });
+  });
+
+  els.messageInput.addEventListener('input', autoResizeTextarea);
+  els.messageInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendTextMessage(els.messageInput.value);
+    }
+  });
+
+  els.composerForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    sendTextMessage(els.messageInput.value);
+  });
+
+  els.micBtn.addEventListener('click', startRecording);
+  els.cancelRecBtn.addEventListener('click', () => {
+    if (state.mediaRecorder) {
+      state.recCancelled = true;
+      state.mediaRecorder.stop();
+    }
+  });
+  els.stopRecBtn.addEventListener('click', () => {
+    if (state.mediaRecorder) {
+      state.recCancelled = false;
+      state.mediaRecorder.stop();
+    }
+  });
+
+  // Boot
+  loadStatus();
+  loadTickets();
+})();
