@@ -116,6 +116,21 @@
     return s;
   }
 
+  const BRAND_MONOGRAM_SVG = `
+    <svg width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <rect width="32" height="32" rx="8" fill="#0F172A" />
+      <path d="M10.5 8.5H16.2C20.2 8.5 23 11.4 23 16C23 20.6 20.2 23.5 16.2 23.5H10.5V8.5Z" stroke="#FFFFFF" stroke-width="2.6" stroke-linejoin="round" />
+      <path d="M10.5 16H17.2" stroke="#14B8A6" stroke-width="2.6" stroke-linecap="round" />
+      <circle cx="18.6" cy="16" r="1.7" fill="#14B8A6" />
+    </svg>
+  `;
+
+  function isNumericCell(raw) {
+    const clean = String(raw || '').replace(/\*\*/g, '').replace(/`/g, '').trim();
+    if (!clean) return false;
+    return /^(?:[—\-]|(?:\$|INR\s*|USD\s*)?\d+(?:[.,]\d+)?(?:\s*(?:%|days?|hrs?|hours?|mins?|months?|years?))?)$/i.test(clean);
+  }
+
   function renderMarkdown(text) {
     if (!text) return '';
     const lines = String(text).replace(/\r\n/g, '\n').split('\n');
@@ -138,32 +153,54 @@
         continue;
       }
 
-      // Markdown table (wrapped in horizontally scrollable card)
+      // Markdown table (wrapped in horizontally scrollable card with numeric alignment)
       if (
         line.trim().startsWith('|') &&
         i + 1 < lines.length &&
         /^\|[\s:\-|]+\|$/.test(lines[i + 1].trim())
       ) {
-        const headerCells = line
+        const rawHeaders = line
           .trim()
           .slice(1, -1)
           .split('|')
-          .map((c) => `<th>${formatInline(c.trim())}</th>`)
-          .join('');
+          .map((c) => c.trim());
+        const alignRow = lines[i + 1]
+          .trim()
+          .slice(1, -1)
+          .split('|')
+          .map((c) => c.trim());
         i += 2;
-        const bodyRows = [];
+        const rawBodyRows = [];
         while (i < lines.length && lines[i].trim().startsWith('|')) {
-          const cells = lines[i]
-            .trim()
-            .slice(1, -1)
-            .split('|')
-            .map((c) => `<td>${formatInline(c.trim())}</td>`)
-            .join('');
-          bodyRows.push(`<tr>${cells}</tr>`);
+          rawBodyRows.push(
+            lines[i]
+              .trim()
+              .slice(1, -1)
+              .split('|')
+              .map((c) => c.trim())
+          );
           i += 1;
         }
+        const numericCols = rawHeaders.map((_, colIdx) => {
+          if (alignRow[colIdx] && alignRow[colIdx].endsWith(':') && !alignRow[colIdx].startsWith(':')) {
+            return true;
+          }
+          const colVals = rawBodyRows.map((r) => r[colIdx] || '').filter(Boolean);
+          return colVals.length > 0 && colVals.every(isNumericCell);
+        });
+        const headerCells = rawHeaders
+          .map((c, idx) => `<th${numericCols[idx] ? ' class="num"' : ''}>${formatInline(c)}</th>`)
+          .join('');
+        const bodyRows = rawBodyRows
+          .map(
+            (r) =>
+              `<tr>${r
+                .map((c, idx) => `<td${numericCols[idx] ? ' class="num"' : ''}>${formatInline(c)}</td>`)
+                .join('')}</tr>`
+          )
+          .join('');
         out.push(
-          `<div class="table-wrap"><table><thead><tr>${headerCells}</tr></thead><tbody>${bodyRows.join('')}</tbody></table></div>`
+          `<div class="table-wrap"><table><thead><tr>${headerCells}</tr></thead><tbody>${bodyRows}</tbody></table></div>`
         );
         continue;
       }
@@ -266,7 +303,9 @@
       const hasMissing = Array.isArray(data.missing_keys) && data.missing_keys.length > 0;
       const allHealthy = hasDocs && data.mcp_connected && !hasMissing;
 
-      els.systemPill.title = `Model: ${data.llm_model} | Guardrail: ${data.guardrail_model} | Voice: ${data.tts_provider}`;
+      els.systemPill.title = allHealthy
+        ? 'All Service Desk systems are operational'
+        : 'Some Service Desk components require attention';
       if (hasMissing) {
         els.systemPillDot.className = 'status-dot warn';
         els.systemPillText.textContent = 'Configuration Needed';
@@ -363,7 +402,7 @@
     }
     if (state.activeAudioBtn) {
       state.activeAudioBtn.classList.remove('playing');
-      state.activeAudioBtn.innerHTML = audioBtnHtml('Play Response');
+      state.activeAudioBtn.innerHTML = audioBtnHtml('Replay Audio');
       state.activeAudioBtn = null;
     }
   }
@@ -421,10 +460,10 @@
              <rect x="6.5" y="2.25" width="5" height="8.5" rx="2.5" stroke="currentColor" stroke-width="1.6"/>
              <path d="M4 8.75C4 11.5 6.2 13.75 9 13.75C11.8 13.75 14 11.5 14 8.75" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
            </svg>
-           <span>Voice Request</span>
+           <span>Voice Message</span>
          </div>`
       : '';
-    wrapper.innerHTML = `<div class="msg-user-bubble">${voiceLabel}${escapeHtml(text)}</div>`;
+    wrapper.innerHTML = `<div class="msg-user-bubble">${voiceLabel}<div class="msg-user-text">${escapeHtml(text)}</div></div>`;
     els.messagesContainer.appendChild(wrapper);
     scrollToBottom();
   }
@@ -436,7 +475,7 @@
     el.innerHTML = `
       <div class="msg-assistant-header">
         <div class="assistant-identity">
-          <span class="assistant-monogram" aria-hidden="true">D</span>
+          <span class="assistant-monogram" aria-hidden="true">${BRAND_MONOGRAM_SVG}</span>
           <span>Deskline Service Desk</span>
         </div>
       </div>
@@ -461,7 +500,7 @@
     header.className = 'msg-assistant-header';
     header.innerHTML = `
       <div class="assistant-identity">
-        <span class="assistant-monogram" aria-hidden="true">D</span>
+        <span class="assistant-monogram" aria-hidden="true">${BRAND_MONOGRAM_SVG}</span>
         <span>Deskline Service Desk</span>
       </div>
     `;
@@ -490,8 +529,7 @@
       }
 
       if (usedMcp) {
-        const mcpTitle = tools.filter((t) => String(t).startsWith('MCP:')).join(', ');
-        pills.push(`<span class="meta-pill directory" title="${escapeHtml(mcpTitle)}">HR/IT Directory (MCP)</span>`);
+        pills.push(`<span class="meta-pill directory">HR/IT Directory (MCP)</span>`);
       }
 
       if (data.ticket_created && data.ticket_created.ticket_id) {
@@ -513,7 +551,7 @@
       replayBtn = document.createElement('button');
       replayBtn.type = 'button';
       replayBtn.className = 'audio-replay-btn';
-      replayBtn.innerHTML = audioBtnHtml('Play Response');
+      replayBtn.innerHTML = audioBtnHtml('Replay Audio');
       replayBtn.addEventListener('click', () => {
         playBase64Audio(data.audio_base64, data.audio_mime_type, replayBtn);
       });
