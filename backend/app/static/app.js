@@ -4,6 +4,7 @@
   const state = {
     history: [],
     sending: false,
+    chatEpoch: 0,
     mediaRecorder: null,
     audioChunks: [],
     recStream: null,
@@ -55,13 +56,18 @@
 
   function formatInline(raw) {
     let s = escapeHtml(raw);
-    // Inline source citations [Source: ...]
+    const saved = [];
+    const stash = (html) => {
+      const idx = saved.push(html) - 1;
+      return `\u0000P${idx}\u0000`;
+    };
+    // Protect inline code spans first so *, [, and IDs inside code aren't altered
+    s = s.replace(/`([^`]+)`/g, (_, code) => stash(`<code>${code}</code>`));
+    // Protect inline source citations [Source: ...]
     s = s.replace(
       /\[Source:\s*([^\]]+)\]/gi,
-      (_, body) => `<span class="inline-citation">${body.trim()}</span>`
+      (_, body) => stash(`<span class="inline-citation">${body.trim()}</span>`)
     );
-    // Inline code
-    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
     // Bold
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     // Italic
@@ -71,6 +77,8 @@
       /(^|[\s(])((?:HD-\d{3,6}|E\d{3,6}))(?=$|[\s.,;:)!?])/g,
       '$1<span class="mono-inline">$2</span>'
     );
+    // Restore protected spans
+    s = s.replace(/\u0000P(\d+)\u0000/g, (_, idx) => saved[Number(idx)] || '');
     return s;
   }
 
@@ -166,6 +174,7 @@
         i < lines.length &&
         lines[i].trim() &&
         !lines[i].trim().startsWith('```') &&
+        !lines[i].trim().startsWith('|') &&
         !/^\s*[-*•]\s+/.test(lines[i]) &&
         !/^\s*\d+\.\s+/.test(lines[i]) &&
         !/^#{1,4}\s+/.test(lines[i])
@@ -233,7 +242,8 @@
 
       els.ticketList.innerHTML = tickets
         .map((t) => {
-          const prioClass = (t.priority || 'low').toLowerCase();
+          const rawPrio = String(t.priority || 'low').toLowerCase();
+          const prioClass = ['high', 'medium', 'low'].includes(rawPrio) ? rawPrio : 'low';
           return `
             <div class="ticket-item" data-ticket-id="${escapeHtml(t.ticket_id)}" data-emp="${escapeHtml(t.employee_id)}">
               <div class="ticket-top">
@@ -297,7 +307,8 @@
     }
     stopActiveAudio();
 
-    const audio = new Audio(`data:${mimeType || 'audio/mpeg'};base64,${base64}`);
+    const safeMime = /^audio\/[a-z0-9.+-]+$/i.test(mimeType || '') ? mimeType : 'audio/mpeg';
+    const audio = new Audio(`data:${safeMime};base64,${base64}`);
     state.activeAudio = audio;
     state.activeAudioBtn = buttonEl || null;
 
@@ -361,7 +372,7 @@
   function appendAssistantMessage(data, { autoPlay = false } = {}) {
     hideEmptyState();
     const wrapper = document.createElement('div');
-    wrapper.className = 'msg msg-assistant';
+    wrapper.className = `msg msg-assistant${data.isSystemError ? ' msg-error' : ''}`;
 
     const header = document.createElement('div');
     header.className = 'msg-assistant-header';
@@ -373,27 +384,29 @@
     body.innerHTML = renderMarkdown(data.answer || '');
     wrapper.appendChild(body);
 
-    // Inline metadata strip (compact, relevant pills only)
+    // Inline metadata strip (compact, relevant pills only; omit for local system/network errors)
     const pills = [];
-    const gStatus = data.guardrail_status || 'passed';
-    if (gStatus === 'passed') {
-      pills.push(`<span class="meta-pill guardrail-ok">Guardrail: Passed</span>`);
-    } else if (gStatus === 'blocked_injection') {
-      pills.push(`<span class="meta-pill guardrail-blocked">Guardrail: Blocked (Injection)</span>`);
-    } else if (gStatus === 'blocked_off_topic') {
-      pills.push(`<span class="meta-pill guardrail-offtopic">Guardrail: Off-topic</span>`);
-    }
+    if (!data.isSystemError) {
+      const gStatus = data.guardrail_status || 'passed';
+      if (gStatus === 'passed') {
+        pills.push(`<span class="meta-pill guardrail-ok">Guardrail: Passed</span>`);
+      } else if (gStatus === 'blocked_injection') {
+        pills.push(`<span class="meta-pill guardrail-blocked">Guardrail: Blocked (Injection)</span>`);
+      } else if (gStatus === 'blocked_off_topic') {
+        pills.push(`<span class="meta-pill guardrail-offtopic">Guardrail: Off-topic</span>`);
+      }
 
-    if (data.pii_redacted) {
-      const types = (data.pii_types_detected || []).length
-        ? ` (${escapeHtml(data.pii_types_detected.join(', '))})`
-        : '';
-      pills.push(`<span class="meta-pill pii">PII Redacted${types}</span>`);
-    }
+      if (data.pii_redacted) {
+        const types = (data.pii_types_detected || []).length
+          ? ` (${escapeHtml(data.pii_types_detected.join(', '))})`
+          : '';
+        pills.push(`<span class="meta-pill pii">PII Redacted${types}</span>`);
+      }
 
-    if (Array.isArray(data.tools_used) && data.tools_used.length > 0) {
-      const compactTools = data.tools_used.map((t) => escapeHtml(t)).join(' · ');
-      pills.push(`<span class="meta-pill tool">${compactTools}</span>`);
+      if (Array.isArray(data.tools_used) && data.tools_used.length > 0) {
+        const compactTools = data.tools_used.map((t) => escapeHtml(t)).join(' · ');
+        pills.push(`<span class="meta-pill tool">${compactTools}</span>`);
+      }
     }
 
     const metaStrip = document.createElement('div');
@@ -469,12 +482,31 @@
     state.sending = busy;
     els.sendBtn.disabled = busy;
     els.micBtn.disabled = busy;
+    document.querySelectorAll('.prompt-chip').forEach((btn) => {
+      btn.disabled = busy;
+    });
+  }
+
+  async function fetchWithTimeout(url, options, timeoutMs = 90000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        throw new Error('Request timed out. Please try again.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function sendTextMessage(text) {
     const clean = (text || '').trim();
     if (!clean || state.sending) return;
 
+    const myEpoch = state.chatEpoch;
     setBusy(true);
     els.messageInput.value = '';
     autoResizeTextarea();
@@ -482,7 +514,7 @@
     const thinking = appendThinking('Checking guardrails & tools');
 
     try {
-      const res = await fetch('/api/chat', {
+      const res = await fetchWithTimeout('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -495,6 +527,7 @@
         throw new Error(err.detail || `Request failed (${res.status})`);
       }
       const data = await res.json();
+      if (myEpoch !== state.chatEpoch) return;
       thinking.remove();
       appendAssistantMessage(data);
 
@@ -508,10 +541,11 @@
         loadStatus();
       }
     } catch (err) {
+      if (myEpoch !== state.chatEpoch) return;
       thinking.remove();
       appendAssistantMessage({
         answer: `Could not reach the Deskline backend: ${err.message}`,
-        guardrail_status: 'passed',
+        isSystemError: true,
       });
     } finally {
       setBusy(false);
@@ -546,7 +580,7 @@
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       appendAssistantMessage({
         answer: 'Voice recording is not supported in this browser context. Please use localhost/HTTPS or type your message.',
-        guardrail_status: 'passed',
+        isSystemError: true,
       });
       return;
     }
@@ -595,12 +629,13 @@
       resetRecordingUi();
       appendAssistantMessage({
         answer: `Microphone permission denied or unavailable: ${err.message}`,
-        guardrail_status: 'passed',
+        isSystemError: true,
       });
     }
   }
 
   async function sendVoiceBlob(blob) {
+    const myEpoch = state.chatEpoch;
     setBusy(true);
     const thinking = appendThinking('Transcribing & running guardrails');
     try {
@@ -609,12 +644,13 @@
       form.append('audio', blob, `voice-query.${ext}`);
       form.append('history_json', JSON.stringify(state.history.slice(-8)));
 
-      const res = await fetch('/api/voice', { method: 'POST', body: form });
+      const res = await fetchWithTimeout('/api/voice', { method: 'POST', body: form });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.detail || `Voice request failed (${res.status})`);
       }
       const data = await res.json();
+      if (myEpoch !== state.chatEpoch) return;
       thinking.remove();
 
       if (data.transcript) {
@@ -633,10 +669,11 @@
         loadStatus();
       }
     } catch (err) {
+      if (myEpoch !== state.chatEpoch) return;
       thinking.remove();
       appendAssistantMessage({
         answer: `Voice processing failed: ${err.message}`,
-        guardrail_status: 'passed',
+        isSystemError: true,
       });
     } finally {
       setBusy(false);
@@ -657,6 +694,7 @@
   els.refreshTicketsBtn.addEventListener('click', loadTickets);
 
   els.newChatBtn.addEventListener('click', () => {
+    state.chatEpoch += 1;
     stopActiveAudio();
     state.history = [];
     els.messagesContainer.innerHTML = '';

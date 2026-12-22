@@ -116,6 +116,12 @@ async def chat(request: ChatRequest) -> AgentResponse:
     )
 
 
+_ALLOWED_AUDIO_EXTENSIONS = {
+    ".flac", ".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".ogg", ".opus", ".wav", ".webm",
+}
+_ALLOWED_AUDIO_MIME_PREFIXES = ("audio/", "video/webm", "video/mp4", "application/ogg", "application/octet-stream")
+
+
 @app.post("/api/voice", response_model=VoiceResponse)
 async def voice(
     audio: UploadFile = File(...),
@@ -131,6 +137,21 @@ async def voice(
               -> edge-tts MP3 -> base64 JSON response
     """
     cfg = get_settings()
+    filename = (audio.filename or "recording.webm").strip()
+    ext = Path(filename).suffix.lower()
+    content_type = (audio.content_type or "").lower().split(";")[0].strip()
+
+    if ext and ext not in _ALLOWED_AUDIO_EXTENSIONS:
+        raise HTTPException(
+            status_code=415,
+            detail=f"Unsupported audio format '{ext}'. Supported types: webm, wav, mp3, m4a, ogg, opus, flac, mp4.",
+        )
+    if content_type and not content_type.startswith(_ALLOWED_AUDIO_MIME_PREFIXES):
+        raise HTTPException(
+            status_code=415,
+            detail=f"Unsupported media type '{content_type}'. Please upload an audio recording.",
+        )
+
     audio_bytes = await audio.read()
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
@@ -150,7 +171,7 @@ async def voice(
     try:
         raw_transcript, stt_label = await transcribe_audio(
             audio_bytes=audio_bytes,
-            filename=audio.filename or "recording.webm",
+            filename=filename,
             settings=cfg,
         )
     except MissingAPIKeyError as exc:
@@ -166,11 +187,24 @@ async def voice(
             stt_provider=cfg.stt_provider,
             tts_provider=cfg.tts_provider,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
+        err_text = str(exc).lower()
         logger.error("STT failed: %s", exc)
+        if (
+            "could not process file" in err_text
+            or "valid media file" in err_text
+            or "invalid_request_error" in err_text
+            or "file must be one of" in err_text
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Could not process the uploaded audio file. Please send a valid audio recording (webm, wav, mp3, m4a, or ogg).",
+            )
         return JSONResponse(
             status_code=502,
-            content={"detail": f"Speech-to-text failed: {exc}"},
+            content={"detail": "Speech-to-text service failed temporarily. Please try again."},
         )
 
     if not raw_transcript.strip():

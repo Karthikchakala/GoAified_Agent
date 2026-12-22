@@ -53,6 +53,7 @@ MCP_HOST = os.getenv("MCP_SERVER_HOST", "0.0.0.0")
 MCP_PORT = int(os.getenv("MCP_SERVER_PORT", "8001"))
 
 _EMPLOYEE_ID_RE = re.compile(r"^E\d{3,6}$")
+_EMPLOYEE_ID_LOOSE_RE = re.compile(r"^E[\s\-]+(\d{3,6})$")
 
 
 def _build_mcp() -> FastMCP:
@@ -92,6 +93,10 @@ def _serialize_row(row: dict[str, Any]) -> dict[str, Any]:
 
 def _normalize_employee_id(employee_id: str) -> str:
     emp_id = (employee_id or "").strip().upper()
+    # Normalize benign voice/typo spacing or hyphenation (e.g. "E 102", "E-102" -> "E102")
+    loose_match = _EMPLOYEE_ID_LOOSE_RE.match(emp_id)
+    if loose_match:
+        emp_id = f"E{loose_match.group(1)}"
     if not _EMPLOYEE_ID_RE.match(emp_id):
         raise ValueError(
             f"Invalid employee_id '{employee_id}'. Expected format like 'E102'."

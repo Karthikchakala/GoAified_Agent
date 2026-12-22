@@ -73,7 +73,7 @@ class Settings(BaseSettings):
 
     # RAG
     rag_top_k: int = 4
-    rag_score_threshold: float = 0.73
+    rag_score_threshold: float = 0.70
     policies_dir: str = str(Path(__file__).resolve().parents[2] / "data" / "policies")
 
     # Postgres

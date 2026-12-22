@@ -82,6 +82,13 @@ _REGEX_RULES: list[tuple[str, re.Pattern[str], str]] = [
         "[REDACTED_EMAIL]",
     ),
     (
+        "EMAIL_ADDRESS",
+        re.compile(
+            r"(?i)\b[A-Za-z0-9._%+\-]+\s+at\s+[A-Za-z0-9.\-]+\.(?:com|io|org|net|in|co|edu|gov)\b"
+        ),
+        "[REDACTED_EMAIL]",
+    ),
+    (
         "IN_PAN",
         re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b"),
         "[REDACTED_ID]",

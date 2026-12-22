@@ -118,9 +118,12 @@ $$;
 REVOKE ALL ON SCHEMA hr_it FROM PUBLIC;
 REVOKE ALL ON SCHEMA rag FROM PUBLIC;
 
--- mcp_readonly: strictly SELECT on employee, leave, and IT asset tables ONLY
+-- mcp_readonly: strictly SELECT on non-sensitive employee columns, leave, and IT assets ONLY
 GRANT USAGE ON SCHEMA hr_it TO mcp_readonly;
-GRANT SELECT ON TABLE hr_it.employees TO mcp_readonly;
+GRANT SELECT (
+    employee_id, full_name, department, role_title,
+    manager_id, location, work_mode, hire_date, status
+) ON TABLE hr_it.employees TO mcp_readonly;
 GRANT SELECT ON TABLE hr_it.leave_balances TO mcp_readonly;
 GRANT SELECT ON TABLE hr_it.it_assets TO mcp_readonly;
 -- Explicitly forbid writes or access to tickets/rag for mcp_readonly
