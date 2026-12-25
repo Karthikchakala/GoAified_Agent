@@ -2,7 +2,7 @@
 
 Enterprise HR & IT Helpdesk agent combining cited policy RAG (`pgvector`), least-privilege PostgreSQL employee/asset lookups via a standalone FastMCP server, 3-layer defense-in-depth LangGraph guardrails, full text-and-voice parity (`whisper-large-v3-turbo` + `edge-tts`), and live support ticket creation.
 
-> **Loom Walkthrough (< 5 min, including live voice exchange):** [Add Loom Link Here]
+> **Loom Walkthrough (< 5 min, including live voice exchange):** [Watch Demo on Loom](https://www.loom.com/share/f5fcd73a24074927834a755e5a47ef5e)
 
 ### Assignment Requirements Coverage
 
